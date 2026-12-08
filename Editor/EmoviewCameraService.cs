@@ -1,211 +1,281 @@
-// File: Assets/EmoviewTool/Scripts/EmoviewCameraService.cs - Provides camera setup, placement, and cleanup algorithms optimized for facial framing.
 using System.Collections.Generic;
 using UnityEngine;
 
 namespace EmoviewTool
 {
-    /// 
-    /// Static service providing optimized facial camera creation, head detection, and positioning functionality.
-    /// 
     public static class EmoviewCameraService
     {
-        // Default fallbacks and limits for head height calculation
-        private const float DefaultHeadHeight = 0.22f;
-        private const float DefaultHeadTopOffset = 0.14f;
-        private const float FallbackYOffset = 1.5f;
+        // Fraction of the square frame the face should fill.
+        private const float TargetOccupancy = 0.90f;
+        private const float MinDistance = 0.10f;
+        private const float MaxDistance = 3.0f;
 
-        /// 
-        /// Instantiates and initializes a target camera configured specifically for rendering avatar facial expressions.
-        /// 
-        /// Target avatar GameObject.
-        /// Flag to specify if debug naming conventions should apply.
-        /// Configured Camera component instance.
+        // Face box bounds from rig landmarks: the highest non-cosmetic object under the Head bone,
+        // down to the chin landmark or the Neck position. Landmarks measure the rig instead of
+        // assuming anatomy, so head size and head-body proportion come from the avatar itself.
+        // The landmark values themselves are capped, so the box centre and the box size always agree.
+        private const float MaxHairlineAboveHeadBone = 0.13f;
+        private const float MaxChinDropBelowHeadBone = 0.07f;
+        private const float MaxChinAboveHeadBone = 0.02f;
+        private const float MinFaceBoxHeight = 0.07f;
+        private const float MinFaceWidth = 0.04f;
+        private const float MaxFaceWidth = 0.12f;
+        // Used only when the rig has no usable landmark.
+        private const float FallbackHairline = 0.10f;
+        private const float FallbackChinDrop = 0.05f;
+
+        // Renderer belongs to the head region when its bounds centre is near the Head bone.
+        private const float HeadRegionWindow = 0.40f;
+
+        // Reused across the batch capture loop so per-clip calls allocate nothing.
+        private static readonly List<Transform> childBuffer = new List<Transform>();
+        private static readonly List<SkinnedMeshRenderer> rendererBuffer = new List<SkinnedMeshRenderer>();
+        // Membership of rendererBuffer, resolved once per face-box build and read by the measurement pass.
+        private static readonly List<bool> headMembershipBuffer = new List<bool>();
+
+        /// <summary>Creates and configures a camera framed for an avatar's face.</summary>
         public static Camera SetupFacialCamera(GameObject avatar, bool isDebugMode)
         {
-            // Determine camera GameObject name based on debug configuration
-            string cameraName = isDebugMode ? "EmoviewFacialCamera_Debug" : "EmoviewFacialCamera";
-
-            // Create new GameObject dedicated for camera setup
-            GameObject cameraObj = new GameObject(cameraName);
-
-            // Add Camera component to the new GameObject
+            GameObject cameraObj = new GameObject(isDebugMode ? "EmoviewFacialCamera_Debug" : "EmoviewFacialCamera");
             Camera camera = cameraObj.AddComponent<Camera>();
 
-            // Configure rendering flags for clean background isolation
             camera.clearFlags = CameraClearFlags.SolidColor;
             camera.backgroundColor = Color.white;
-
-            // Set frustum clipping planes suitable for close-up facial framing
             camera.nearClipPlane = 0.01f;
             camera.farClipPlane = 100f;
-
-            // Set narrow field of view to minimize perspective distortion on faces
             camera.fieldOfView = 20f;
 
-            // Align camera transform to face the avatar's head
-            UpdateCameraPosition(camera, avatar);
+            UpdateCameraPosition(camera, avatar, isDebugMode);
 
             return camera;
         }
 
-        /// 
-        /// Calculates optimal positioning and framing for the facial camera relative to target avatar's head.
-        /// 
-        /// Camera instance to position.
-        /// Target avatar GameObject.
-        public static void UpdateCameraPosition(Camera camera, GameObject avatar)
+        /// <summary>Positions the camera so the whole face fills TargetOccupancy of the square frame.</summary>
+        public static void UpdateCameraPosition(Camera camera, GameObject avatar, bool logDebug = false)
         {
-            // Early exit if required dependencies are missing
             if (camera == null || avatar == null)
             {
                 return;
             }
 
-            // Retrieve target head bone transform
-            Transform headBone = GetHeadBoneTransform(avatar);
-            Vector3 basePosition = headBone.position;
-            Quaternion baseRotation = headBone.rotation;
+            Animator animator = avatar.GetComponent<Animator>();
+            Transform headBone = GetHeadBoneTransform(avatar, animator);
+            Quaternion headRotation = headBone.rotation;
 
-            // Compute head dimensions and top position
-            float headHeight = CalculateHeadHeightAndTop(headBone, avatar, out float topY);
+            CalculateFaceBox(headBone, avatar, animator, out Vector3 faceCenter, out float dominantExtent, logDebug);
 
-            // Determine vertical midpoint target for framing focus
-            float targetCenterY = Mathf.Lerp(basePosition.y, topY, 0.5f);
-            Vector3 targetLookAtPosition = new Vector3(basePosition.x, targetCenterY, basePosition.z);
-
-            // Target occupancy ratio (higher value means tighter framing)
-            float targetOccupancy = Mathf.Max(0.1f, 1.05f);
-
-            // Compute framing distance using trigonometric FOV calculation
+            // Frame extent at distance d is 2 * d * tan(halfFov). The dominant face extent must equal
+            // TargetOccupancy of that extent, so the face plane sits at
+            // d = dominant / (2 * tan(halfFov) * TargetOccupancy).
             float halfFovRad = camera.fieldOfView * 0.5f * Mathf.Deg2Rad;
-            float distance = (headHeight * 0.5f) / (Mathf.Tan(halfFovRad) * targetOccupancy);
+            float distance = dominantExtent / (2f * Mathf.Tan(halfFovRad) * TargetOccupancy);
+            distance = Mathf.Clamp(distance, MinDistance, MaxDistance);
 
-            // Clamp camera distance within safe operational boundaries
-            distance = Mathf.Clamp(distance, 0.05f, 3.0f);
+            camera.transform.position = faceCenter + (headRotation * Vector3.forward * distance);
+            camera.transform.LookAt(faceCenter, headRotation * Vector3.up);
 
-            // Calculate forward direction vector using head rotation
-            Vector3 forwardDir = baseRotation * Vector3.forward;
-
-            // Offset camera transform away from head center along forward vector
-            camera.transform.position = targetLookAtPosition + (forwardDir * distance);
-
-            // Align camera orientating toward focus point using head up direction
-            camera.transform.LookAt(targetLookAtPosition, baseRotation * Vector3.up);
+            if (logDebug)
+            {
+                Debug.Log($"[Emoview] distance={distance:F3} frameExtent={(2f * distance * Mathf.Tan(halfFovRad)):F3}");
+            }
         }
 
-        /// 
-        /// Locates head bone transform from Humanoid Animator or fallback hierarchy search.
-        /// 
-        /// Target avatar GameObject.
-        /// Head bone Transform or root transform if not found.
-        private static Transform GetHeadBoneTransform(GameObject avatar)
+        /// <summary>Returns the Head bone, or the avatar root when no head can be resolved.</summary>
+        private static Transform GetHeadBoneTransform(GameObject avatar, Animator animator)
         {
-            // Attempt to retrieve Head bone via Animator or fallback string name
-            Transform head = FindBoneTransform(avatar, HumanBodyBones.Head, "Head");
-            if (head != null)
-            {
-                return head;
-            }
-
-            // Fallback to avatar root transform if head bone lookup fails
-            return avatar.transform;
+            Transform head = FindBoneTransform(avatar, animator, HumanBodyBones.Head, "Head");
+            return head != null ? head : avatar.transform;
         }
 
-        /// 
-        /// Estimates head height and highest point using child bone transforms and SkinnedMeshRenderer bounds.
-        /// 
-        /// Transform of the head bone.
-        /// Target avatar GameObject.
-        /// Calculated Y position representing top of head.
-        /// Calculated height of the head region.
-        private static float CalculateHeadHeightAndTop(Transform headBone, GameObject avatar, out float topY)
+        /// <summary>
+        /// Builds the face box from rig landmarks in the head's own frame (y up, z forward, origin at
+        /// the Head bone): the highest object under the Head bone as the upper bound, the Neck position
+        /// as the lower bound, both capped to a plausible face region. The width is measured from the
+        /// head geometry's front half.
+        /// </summary>
+        private static void CalculateFaceBox(Transform headBone, GameObject avatar, Animator animator, out Vector3 faceCenter, out float dominantExtent, bool logDebug)
         {
-            // Fallback calculation when head bone reference is absent
-            if (headBone == null)
-            {
-                topY = avatar.transform.position.y + FallbackYOffset;
-                return DefaultHeadHeight;
-            }
+            childBuffer.Clear();
+            headBone.GetComponentsInChildren(true, childBuffer);
 
-            float headY = headBone.position.y;
-            topY = headY;
+            float topLocalY = 0f;
+            string topName = null;
 
-            // Use non-allocating List parameter to retrieve child transforms without GC allocations
-            List<Transform> childrenList = new List<Transform>();
-            headBone.GetComponentsInChildren(true, childrenList);
-
-            // Scan child hierarchy transforms for maximum elevation
-            int childCount = childrenList.Count;
+            int childCount = childBuffer.Count;
             for (int i = 0; i < childCount; i++)
             {
-                Transform child = childrenList[i];
-                if (child != null && child.position.y > topY)
-                {
-                    topY = child.position.y;
-                }
-            }
-
-            float hierarchyHeight = topY - headY;
-
-            // Validate if hierarchy elevation falls within reasonable head scale
-            if (hierarchyHeight >= 0.05f && hierarchyHeight <= 0.40f)
-            {
-                return hierarchyHeight * 1.5f;
-            }
-
-            // Use non-allocating List for SkinnedMeshRenderer lookup
-            List<SkinnedMeshRenderer> rendererList = new List<SkinnedMeshRenderer>();
-            avatar.GetComponentsInChildren(true, rendererList);
-
-            float meshMaxY = headY;
-            bool foundMesh = false;
-
-            // Scan mesh bounding boxes to detect top head geometry
-            int rendererCount = rendererList.Count;
-            for (int i = 0; i < rendererCount; i++)
-            {
-                SkinnedMeshRenderer smr = rendererList[i];
-                if (smr == null || smr.sharedMesh == null)
+                Transform child = childBuffer[i];
+                if (child == null)
                 {
                     continue;
                 }
 
-                Bounds bounds = smr.bounds;
-
-                // Validate if mesh bounds center is near the head bone vertical plane
-                if (Mathf.Abs(bounds.center.y - headY) < 0.4f)
+                float localY = headBone.InverseTransformPoint(child.position).y;
+                if (localY > topLocalY)
                 {
-                    if (bounds.max.y > meshMaxY)
-                    {
-                        meshMaxY = bounds.max.y;
-                        foundMesh = true;
-                    }
+                    topLocalY = localY;
+                    topName = child.name;
                 }
             }
 
-            // Return mesh bounds derived height if valid elevation offset found
-            if (foundMesh && (meshMaxY - headY) > 0.05f)
+            if (topLocalY <= 0f)
             {
-                topY = meshMaxY;
-                return (meshMaxY - headY) * 1.4f;
+                topLocalY = FallbackHairline;
+                topName = "fallback";
             }
 
-            // Default fallback calculation when elevation measurement is uncertain
-            topY = headY + DefaultHeadTopOffset;
-            return DefaultHeadHeight;
+            Transform lowerLandmark = FindBoneTransform(avatar, animator, HumanBodyBones.Neck, "Neck") ?? FindDescendantByName(avatar, "Neck");
+
+            float rawTopLocalY = topLocalY;
+            float rawBottomLocalY = lowerLandmark != null
+                ? headBone.InverseTransformPoint(lowerLandmark.position).y
+                : -FallbackChinDrop;
+
+            // Cap each bound on its own so the box centre agrees with the box size. Without the caps,
+            // one tall bone or a Neck landmark far below the chin would shift the centre away from the face.
+            topLocalY = Mathf.Min(topLocalY, MaxHairlineAboveHeadBone);
+            float bottomLocalY = Mathf.Clamp(rawBottomLocalY, -MaxChinDropBelowHeadBone, MaxChinAboveHeadBone);
+
+            if (topLocalY - bottomLocalY < MinFaceBoxHeight)
+            {
+                bottomLocalY = topLocalY - MinFaceBoxHeight;
+            }
+
+            rendererBuffer.Clear();
+            avatar.GetComponentsInChildren(true, rendererBuffer);
+            ResolveHeadMembership(headBone);
+
+            float faceHeight = topLocalY - bottomLocalY;
+            MeasureFaceGeometry(headBone, out float faceWidth, out float facePlaneZ);
+            faceWidth = Mathf.Clamp(Mathf.Min(faceWidth, faceHeight), MinFaceWidth, MaxFaceWidth);
+
+            dominantExtent = Mathf.Max(faceHeight, faceWidth);
+            faceCenter = headBone.TransformPoint(new Vector3(0f, (topLocalY + bottomLocalY) * 0.5f, facePlaneZ));
+
+            if (logDebug)
+            {
+                Debug.Log($"[Emoview] face box: top={topLocalY:F3} raw={rawTopLocalY:F3} ({topName}) bottom={bottomLocalY:F3} raw={rawBottomLocalY:F3} ({(lowerLandmark != null ? lowerLandmark.name : "fallback")}) height={faceHeight:F3} width={faceWidth:F3} planeZ={facePlaneZ:F3}");
+            }
         }
 
-        /// 
-        /// Finds specific bone transform using Animator Humanoid mapping or direct path child lookup.
-        /// 
-        /// Target avatar GameObject.
-        /// Humanoid bone classification.
-        /// Fallback object name to search in hierarchy.
-        /// Matching Transform if found; otherwise, null.
-        private static Transform FindBoneTransform(GameObject avatar, HumanBodyBones boneType, string fallbackName)
+        /// <summary>
+        /// Resolves head membership per renderer once: the head's own subtree when it has one, otherwise
+        /// the bounds window. The result is cached so the measurement pass does not re-evaluate it.
+        /// </summary>
+        private static void ResolveHeadMembership(Transform headBone)
         {
-            // Attempt to resolve bone reference via Animator Humanoid definition
-            if (avatar.TryGetComponent(out Animator animator))
+            headMembershipBuffer.Clear();
+
+            int rendererCount = rendererBuffer.Count;
+            bool headSubtreeFound = false;
+            for (int i = 0; i < rendererCount; i++)
+            {
+                SkinnedMeshRenderer smr = rendererBuffer[i];
+                if (smr != null && smr.sharedMesh != null && smr.transform.IsChildOf(headBone))
+                {
+                    headSubtreeFound = true;
+                    break;
+                }
+            }
+
+            for (int i = 0; i < rendererCount; i++)
+            {
+                SkinnedMeshRenderer smr = rendererBuffer[i];
+                if (smr == null || smr.sharedMesh == null)
+                {
+                    headMembershipBuffer.Add(false);
+                    continue;
+                }
+
+                if (headSubtreeFound)
+                {
+                    headMembershipBuffer.Add(smr.transform.IsChildOf(headBone));
+                }
+                else
+                {
+                    headMembershipBuffer.Add(Mathf.Abs(smr.bounds.center.y - headBone.position.y) <= HeadRegionWindow);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Measures the front-half width (hair capped out) and the face plane depth in one pass over the
+        /// cached membership, so each renderer's bounds are transformed once.
+        /// </summary>
+        private static void MeasureFaceGeometry(Transform headBone, out float faceWidth, out float facePlaneZ)
+        {
+            Vector3 frontMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            Vector3 frontMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+            float sum = 0f;
+            int used = 0;
+
+            int rendererCount = rendererBuffer.Count;
+            for (int i = 0; i < rendererCount; i++)
+            {
+                if (!headMembershipBuffer[i])
+                {
+                    continue;
+                }
+
+                Bounds bounds = rendererBuffer[i].bounds;
+                float localZ = headBone.InverseTransformPoint(bounds.center).z;
+
+                AccumulateLocalCorners(headBone, bounds, ref frontMin, ref frontMax, localZ);
+                sum += Mathf.Max(0f, localZ);
+                used++;
+            }
+
+            faceWidth = frontMax.x <= frontMin.x ? MinFaceWidth : frontMax.x - frontMin.x;
+            facePlaneZ = used > 0 ? sum / used : 0f;
+        }
+
+        /// <summary>Union of a world-space bounds in the head's own orientation, keeping corners at or in front of minZ.</summary>
+        private static void AccumulateLocalCorners(Transform headBone, Bounds bounds, ref Vector3 min, ref Vector3 max, float minZ)
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                Vector3 corner = new Vector3(
+                    (i & 1) == 0 ? bounds.min.x : bounds.max.x,
+                    (i & 2) == 0 ? bounds.min.y : bounds.max.y,
+                    (i & 4) == 0 ? bounds.min.z : bounds.max.z);
+
+                Vector3 local = headBone.InverseTransformPoint(corner);
+                if (local.z < minZ)
+                {
+                    continue;
+                }
+
+                if (local.x < min.x)
+                {
+                    min.x = local.x;
+                }
+                if (local.y < min.y)
+                {
+                    min.y = local.y;
+                }
+                if (local.z < min.z)
+                {
+                    min.z = local.z;
+                }
+                if (local.x > max.x)
+                {
+                    max.x = local.x;
+                }
+                if (local.y > max.y)
+                {
+                    max.y = local.y;
+                }
+                if (local.z > max.z)
+                {
+                    max.z = local.z;
+                }
+            }
+        }
+
+        /// <summary>Resolves a bone through the Animator humanoid map, then by direct child name.</summary>
+        private static Transform FindBoneTransform(GameObject avatar, Animator animator, HumanBodyBones boneType, string fallbackName)
+        {
+            if (animator != null)
             {
                 Transform bone = animator.GetBoneTransform(boneType);
                 if (bone != null)
@@ -214,17 +284,31 @@ namespace EmoviewTool
                 }
             }
 
-            // Attempt fallback lookup by child transform path name
             return avatar.transform.Find(fallbackName);
         }
 
-        /// 
-        /// Instantly cleans up and destroys the created camera GameObject.
-        /// 
-        /// Camera reference to destroy.
+        /// <summary>Searches the whole avatar hierarchy for an object with the given name.</summary>
+        private static Transform FindDescendantByName(GameObject avatar, string name)
+        {
+            childBuffer.Clear();
+            avatar.GetComponentsInChildren(true, childBuffer);
+
+            int childCount = childBuffer.Count;
+            for (int i = 0; i < childCount; i++)
+            {
+                Transform child = childBuffer[i];
+                if (child != null && child.name == name)
+                {
+                    return child;
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>Destroys the camera's GameObject immediately.</summary>
         public static void DestroyCamera(Camera camera)
         {
-            // Validate camera reference and destroy attached GameObject immediately
             if (camera != null)
             {
                 Object.DestroyImmediate(camera.gameObject);

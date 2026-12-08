@@ -1,6 +1,11 @@
 name: "Build unitypackage"
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - package.json
   workflow_dispatch:
 
 permissions:
@@ -16,15 +21,26 @@ jobs:
       - name: "Checkout"
         uses: "actions/checkout@v4"
 
+      - name: "Check release needed"
+        id: "check"
+        run: |
+          version=$(jq -r .version package.json)
+          if gh release view "$version" >/dev/null 2>&1; then
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "released=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: "Build"
         id: "build"
+        if: ${{ steps.check.outputs.released == 'false' }}
         uses: "docker://ghcr.io/rerigferl/vpm-packager:latest"
         with:
           args: "-z -u"
 
       - name: "Create Release"
         uses: "softprops/action-gh-release@v2"
-        if: ${{ steps.build.outputs.package-version != '0.0.0' }}
+        if: ${{ steps.check.outputs.released == 'false' && steps.build.outputs.package-version != '0.0.0' }}
         with:
           tag_name: ${{ steps.build.outputs.package-version }}
           generate_release_notes: true
@@ -32,3 +48,14 @@ jobs:
             ${{ steps.build.outputs.zip-path }}
             ${{ steps.build.outputs.unitypackage-path }}
             ${{ steps.build.outputs.manifest-path }}
+
+      - name: "Trigger VPM Repo Listing rebuild"
+        if: ${{ steps.check.outputs.released == 'false' && steps.build.outputs.package-version != '0.0.0' }}
+        env:
+          VPM_LISTING_TOKEN: ${{ secrets.VPM_LISTING_TOKEN }}
+          VPM_REPO: "zgraPTR/vpm-repos"
+        run: |
+          curl -fsS -X POST "https://api.github.com/repos/${VPM_REPO}/actions/workflows/build-listing.yml/dispatches" \
+            -H "Authorization: Bearer ${VPM_LISTING_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -d '{"ref":"main"}'
